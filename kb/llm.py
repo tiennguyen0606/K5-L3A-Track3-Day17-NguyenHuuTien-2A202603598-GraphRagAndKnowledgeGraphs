@@ -86,6 +86,7 @@ def imap(fn: Callable, items: list, workers: int | None = None) -> Iterator:
     (so callers can write each result to disk immediately). Token usage of the workers is
     added to the caller's counter."""
     from concurrent.futures import ThreadPoolExecutor
+    from collections import deque
 
     parent = usage()
 
@@ -98,8 +99,22 @@ def imap(fn: Callable, items: list, workers: int | None = None) -> Iterator:
             with _lock:
                 _merge(parent, child)
 
-    with ThreadPoolExecutor(max_workers=workers or config.WORKERS) as pool:
-        yield from pool.map(run, items)
+    width = workers or config.WORKERS
+    with ThreadPoolExecutor(max_workers=width) as pool:
+        pending = deque()
+        source = iter(items)
+        for _ in range(width):
+            try:
+                pending.append(pool.submit(run, next(source)))
+            except StopIteration:
+                break
+        while pending:
+            result = pending.popleft().result()
+            yield result
+            try:
+                pending.append(pool.submit(run, next(source)))
+            except StopIteration:
+                pass
 
 
 def pmap(fn: Callable, items: list, workers: int | None = None) -> list:
@@ -117,7 +132,7 @@ def _load_cache() -> dict[str, dict]:
     if _cache is None:
         _cache = {}
         if _CACHE_FILE.exists():
-            for line in _CACHE_FILE.read_text().splitlines():
+            for line in _CACHE_FILE.read_text(encoding="utf-8").splitlines():
                 try:
                     row = json.loads(line)
                     _cache[row["key"]] = row
@@ -174,7 +189,7 @@ def _openai(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str,
     client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None)
     resp = client.chat.completions.create(
         # Newer OpenAI models take max_completion_tokens and reject a custom temperature.
-        model=model, max_completion_tokens=max_tokens,
+        model=model, max_completion_tokens=max(max_tokens, THINKING_FLOOR),
         messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}])
     u = resp.usage
     return resp.choices[0].message.content or "", u.prompt_tokens, u.completion_tokens
@@ -248,16 +263,34 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
 
     fn = _PROVIDERS[provider]
     t0 = time.time()
-    for attempt in range(4):
+    # Free-tier Gemini often returns 429; use more attempts and longer waits than generic transient errors.
+    max_attempts = 8
+    for attempt in range(max_attempts):
         try:
             text, tin, tout = fn(model, system, prompt, max_tokens)
             break
         except Exception as exc:  # retry transient errors with backoff
-            if attempt == 3 or provider == "stub":
+            if getattr(exc, "status_code", None) == 402 or "free-models-per-day" in str(exc):
                 raise
-            wait = 2 ** attempt * 3
-            print(f"  [llm] {type(exc).__name__}: {str(exc)[:120]} -> retry in {wait}s")
+            if isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 401, 403, 404):
+                detail = exc.read().decode("utf-8", "replace")
+                try:
+                    message = json.loads(detail).get("error", {}).get("message", detail)
+                except json.JSONDecodeError:
+                    message = detail
+                raise RuntimeError(f"LLM API HTTP {exc.code}: {message}") from exc
+            if attempt == max_attempts - 1 or provider == "stub":
+                raise
+            name = type(exc).__name__
+            msg = str(exc)
+            rate_limited = "429" in msg or "RateLimit" in name or "RESOURCE_EXHAUSTED" in msg
+            wait = (2 ** min(attempt, 5) * 5) if rate_limited else (2 ** min(attempt, 3) * 3)
+            # Cap so a single call does not stall forever, but still cool down free-tier quotas.
+            wait = min(wait, 90 if rate_limited else 24)
+            print(f"  [llm] {name}: {msg[:120]} -> retry in {wait}s")
             time.sleep(wait)
+    else:  # pragma: no cover - loop always breaks or raises
+        raise RuntimeError("LLM call failed without raising")
     sec = time.time() - t0
     u.seconds += sec
     u.calls += 1
@@ -269,7 +302,7 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         row = {"key": key, "text": text, "in": tin, "out": tout, "sec": round(sec, 2)}
         with _lock:
             cache[key] = row
-            with _CACHE_FILE.open("a") as f:
+            with _CACHE_FILE.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
     return text
 
